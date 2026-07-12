@@ -1,0 +1,9 @@
+streamlit>=1.38
+pandas>=2.2
+numpy>=1.26
+plotly>=5.24
+scikit-learn>=1.5
+asyncpg>=0.29
+python-dotenv>=1.0
+stanza>=1.8
+sentence-transformers>=3.0
