@@ -22,3 +22,6 @@ env/
 
 # Data (may contain unpublished newsroom content)
 data/*.json
+# Regenerable via data/realworld/build_dataset.py (~15MB of e5-large embeddings);
+# the public raw_feeds.json seed + label scripts are committed instead.
+data/realworld/labeled_dataset.json
