@@ -175,14 +175,31 @@ def _entities_confirm(a: frozenset[str], b: frozenset[str], min_overlap: int = _
     return len(a & b) >= min_overlap
 
 
-def _confirm(lemma_score: float, entities_confirm: bool | None, lemma_floor: float) -> bool:
+def _confirm(
+    lemma_score: float,
+    entities_confirm: bool | None,
+    lemma_floor: float,
+    *,
+    require_both_signals: bool = False,
+) -> bool:
     """Conjunctive confirm signal: (lemma-bag overlap OR entity overlap==True),
     but an explicit entity_confirm is False (both sides classified, confirmed
     NOT overlapping) VETOES the merge outright -- it cannot be overridden by a
     passing lemma score. This is what actually stops same-boilerplate-title
-    hard negatives (see docstring); a plain OR without the veto does not."""
+    hard negatives (see docstring); a plain OR without the veto does not.
+
+    require_both_signals=True switches from OR to AND semantics: a merge is
+    ONLY confirmed when the lemma floor is cleared AND entities explicitly
+    overlap (entities_confirm is True) -- ad hoc exploratory option added to
+    quantify whether an even tighter conjunction reduces max cluster size /
+    hard-negative false-merges further at the cost of real-pair recall
+    (Natan's explicit question: is OR still too loose?). Not part of the
+    validated default; see VALIDATION_REPORT.md for the AND-vs-OR comparison.
+    """
     if entities_confirm is False:
         return False
+    if require_both_signals:
+        return lemma_score >= lemma_floor and entities_confirm is True
     return lemma_score >= lemma_floor or entities_confirm is True
 
 
@@ -233,6 +250,7 @@ def run(
     reconcile: bool = DEFAULT_RECONCILE,
     reconcile_embedding_floor: float | None = None,
     entities_by_article_id: dict[str, object] | None = None,
+    require_both_signals: bool = False,
 ) -> ClusteringResult:
     """Streaming replay with the redesign changes described in the module
     docstring, followed by an optional order-independent reconcile() pass
@@ -309,7 +327,7 @@ def run(
             if best_c is not None and best_score >= shingle_threshold:
                 lemma_score = _lemma_bag_jaccard(a_lemma_bag, best_c.lemma_union) if (a_lemma_bag or best_c.lemma_union) else 0.0
                 entity_ok = _entities_confirm(a_entities, best_c.entity_union)
-                if _confirm(lemma_score, entity_ok, lemma_floor):
+                if _confirm(lemma_score, entity_ok, lemma_floor, require_both_signals=require_both_signals):
                     decided_label, decided_step = best_c.label, "shingle_confirmed"
 
         # Step 3: centroid embedding + conjunctive lemma/entity confirm + temporal decay
@@ -323,7 +341,7 @@ def run(
                     continue
                 lemma_score = _lemma_bag_jaccard(a_lemma_bag, c.lemma_union) if (a_lemma_bag or c.lemma_union) else 0.0
                 entity_ok = _entities_confirm(a_entities, c.entity_union)
-                if not _confirm(lemma_score, entity_ok, lemma_floor):
+                if not _confirm(lemma_score, entity_ok, lemma_floor, require_both_signals=require_both_signals):
                     continue
                 if decayed > best_rank:
                     best_rank, best_c = decayed, c
@@ -398,6 +416,7 @@ def run(
             lemma_floor=lemma_floor,
             shingle_threshold=shingle_threshold,
             active_window_hours=active_window_hours,
+            require_both_signals=require_both_signals,
         )
 
     return result
@@ -442,6 +461,7 @@ def reconcile_clusters(
     lemma_floor: float = DEFAULT_LEMMA_FLOOR,
     shingle_threshold: float = DEFAULT_SHINGLE_THRESHOLD,
     active_window_hours: float = DEFAULT_ACTIVE_WINDOW_HOURS,
+    require_both_signals: bool = False,
 ) -> ClusteringResult:
     """Order-independent batch reconciliation pass (Linger & Hajaiej 2020's
     antidote to streaming order-dependence): revisit every predicted cluster
@@ -514,7 +534,7 @@ def reconcile_clusters(
                 ent_i = entities_for(member_ids[i], ai)
                 ent_j = entities_for(member_ids[j], aj)
                 entity_ok = _entities_confirm(ent_i, ent_j)
-                confirmed = _confirm(lemma_score, entity_ok, lemma_floor)
+                confirmed = _confirm(lemma_score, entity_ok, lemma_floor, require_both_signals=require_both_signals)
 
                 shingles_i = compute_shingles(_normalize_title(ai.get("original_title", ""), lang_i))
                 shingles_j = compute_shingles(_normalize_title(aj.get("original_title", ""), lang_j))
