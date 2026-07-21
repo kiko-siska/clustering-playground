@@ -251,6 +251,7 @@ def run(
     reconcile_embedding_floor: float | None = None,
     entities_by_article_id: dict[str, object] | None = None,
     require_both_signals: bool = False,
+    production_fidelity_mode: bool = False,
 ) -> ClusteringResult:
     """Streaming replay with the redesign changes described in the module
     docstring, followed by an optional order-independent reconcile() pass
@@ -272,6 +273,23 @@ def run(
     real classifier output once available) -- optional, not required for the
     design to function, unlike production's Step 3 which is entirely inert
     without it (see cascade.py's docstring on that gap).
+
+    `production_fidelity_mode` (added for the TickerAutomation ADR-012
+    validation round): when True, articles with NO entry in
+    `entities_by_article_id` get NO entities at all (None) instead of
+    falling back to this module's free per-article title+body heuristic.
+    This matters because the real production system's CHEAP default (no
+    per-article ingestion-time classification call -- see
+    settings.epic4_entities_at_ingestion_enabled in TickerAutomation) only
+    ever has entities for a cluster once its REPRESENTATIVE has been
+    classified -- exactly what `entities_by_article_id` already contains in
+    this validation harness (`own_entities_by_article`, representative-only).
+    Leaving the heuristic fallback ON (the default, used by every EARLIER
+    validation round in this repo) silently gives every article free,
+    real-time entities no real deployment has, which inflates apparent
+    precision/recall versus what production would actually achieve with its
+    cost-free default. Use this flag for an honest "as actually shipped"
+    number; leave it off to reproduce prior rounds' reported numbers exactly.
 
     reconcile_embedding_floor defaults to embedding_floor if not given --
     exposed separately only so validation scripts can sweep them independently.
@@ -299,9 +317,15 @@ def run(
         a_lemma_bag = _lemma_bag(article.get("original_title", ""), language)
         a_emb = article.get("embedding")
         a_emb_np = np.asarray(a_emb, dtype=np.float64) if a_emb is not None else None
-        a_entities = _flatten_override(overrides.get(article_id)) or _heuristic_entities(
-            article.get("original_title", ""), article.get("original_body")
-        )
+        a_override = _flatten_override(overrides.get(article_id))
+        if a_override is not None:
+            a_entities = a_override
+        elif production_fidelity_mode:
+            a_entities = frozenset()  # no signal, mirrors entities_confirm's "unknown" via empty-check below
+        else:
+            a_entities = _heuristic_entities(
+                article.get("original_title", ""), article.get("original_body")
+            )
 
         scores: dict[str, object] = {}
         decided_label: str | None = None
@@ -417,6 +441,7 @@ def run(
             shingle_threshold=shingle_threshold,
             active_window_hours=active_window_hours,
             require_both_signals=require_both_signals,
+            production_fidelity_mode=production_fidelity_mode,
         )
 
     return result
@@ -462,6 +487,7 @@ def reconcile_clusters(
     shingle_threshold: float = DEFAULT_SHINGLE_THRESHOLD,
     active_window_hours: float = DEFAULT_ACTIVE_WINDOW_HOURS,
     require_both_signals: bool = False,
+    production_fidelity_mode: bool = False,
 ) -> ClusteringResult:
     """Order-independent batch reconciliation pass (Linger & Hajaiej 2020's
     antidote to streaming order-dependence): revisit every predicted cluster
@@ -496,9 +522,12 @@ def reconcile_clusters(
     active_window = timedelta(hours=active_window_hours)
 
     def entities_for(article_id: str, article: dict) -> frozenset[str]:
-        return _flatten_override(overrides.get(article_id)) or _heuristic_entities(
-            article.get("original_title", ""), article.get("original_body")
-        )
+        override = _flatten_override(overrides.get(article_id))
+        if override is not None:
+            return override
+        if production_fidelity_mode:
+            return frozenset()
+        return _heuristic_entities(article.get("original_title", ""), article.get("original_body"))
 
     groups: dict[str, list[str]] = {}
     for aid, label in result.assignments.items():
