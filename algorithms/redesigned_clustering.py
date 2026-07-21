@@ -153,24 +153,38 @@ def _heuristic_entities(title: str, body: str | None) -> frozenset[str]:
     )
 
 
-def _entities_confirm(a: frozenset[str], b: frozenset[str], min_overlap: int = _ENTITY_MIN_OVERLAP) -> bool | None:
+def _entities_confirm(
+    a: frozenset[str] | None, b: frozenset[str] | None, min_overlap: int = _ENTITY_MIN_OVERLAP
+) -> bool | None:
     """Tri-state, mirrors production's real entities_confirm_same_story
     (algorithms/production/ner.py) rather than a plain boolean overlap check:
 
-      True  -- both sides have heuristic entities AND they overlap >= min_overlap.
-      False -- both sides have heuristic entities but they DON'T overlap enough:
-               a genuine "these mention different people/places/orgs" signal,
-               strong enough to VETO a merge even if lemma-bag overlap alone
-               would otherwise clear the floor (see the module docstring's
-               point 2 correction -- an identical/near-identical TITLE trivially
+      True  -- both sides have KNOWN entities AND they overlap >= min_overlap.
+      False -- both sides have KNOWN entities but they DON'T overlap enough --
+               including the case where one or both sides are known to be
+               genuinely EMPTY (classified, confirmed zero entities): a
+               genuine "these don't share named entities" signal, strong
+               enough to VETO a merge even if lemma-bag overlap alone would
+               otherwise clear the floor (see the module docstring's point 2
+               correction -- an identical/near-identical TITLE trivially
                scores lemma_jaccard=1.0 regardless of what the body says, so
                without this veto a same-boilerplate-title hard negative always
                confirms via lemma no matter what the entities say).
-      None  -- at least one side's heuristic found nothing to compare (empty
-               capitalized-token set) -- no signal either way, same graceful
-               degradation as production's real tri-state function.
+      None  -- at least one side is UNKNOWN (None, not merely empty) -- no
+               signal either way, same graceful degradation as production's
+               real tri-state function.
+
+    IMPORTANT: checks identity against None, not truthiness -- an empty
+    frozenset() is a real, KNOWN "found nothing" result and must NOT be
+    treated the same as None ("never checked"). This mirrors a real bug
+    ADR-012 found and fixed in TickerAutomation's own
+    api/clusters/service.py: a `not a or not b` / `if entities else None`
+    truthiness check here previously collapsed "classified, confirmed
+    empty" into "unknown", which measurably let several adversarial
+    hard-negative pairs with genuinely empty entity sets on both sides slip
+    through the confirm gate unchallenged (see diagnose_and_gate_recall.py).
     """
-    if not a or not b:
+    if a is None or b is None:
         return None
     return len(a & b) >= min_overlap
 
@@ -222,7 +236,7 @@ class _ActiveCluster:
     emb_sum: np.ndarray
     member_count: int
     lemma_union: set[str]
-    entity_union: set[str]
+    entity_union: frozenset[str] | None  # None until the first member with KNOWN (possibly empty) entities joins
     min_ts: datetime
     max_ts: datetime
     member_ids: list[str] = field(default_factory=list)
@@ -318,14 +332,20 @@ def run(
         a_emb = article.get("embedding")
         a_emb_np = np.asarray(a_emb, dtype=np.float64) if a_emb is not None else None
         a_override = _flatten_override(overrides.get(article_id))
+        a_entities: frozenset[str] | None
         if a_override is not None:
-            a_entities = a_override
+            a_entities = a_override  # real classified result, possibly empty -- KNOWN
         elif production_fidelity_mode:
-            a_entities = frozenset()  # no signal, mirrors entities_confirm's "unknown" via empty-check below
+            a_entities = None  # genuinely unknown: no classification available for this article
         else:
-            a_entities = _heuristic_entities(
+            heuristic = _heuristic_entities(
                 article.get("original_title", ""), article.get("original_body")
             )
+            # Preserve the ORIGINAL heuristic-mode semantics unchanged (a weak
+            # proxy heuristic finding nothing is treated as "no signal", not
+            # as a confident empty result -- unlike a real classifier's
+            # empty result under production_fidelity_mode/override above).
+            a_entities = heuristic if heuristic else None
 
         scores: dict[str, object] = {}
         decided_label: str | None = None
@@ -385,8 +405,12 @@ def run(
                 cluster.emb_sum = cluster.emb_sum + a_emb_np
                 cluster.member_count += 1
             cluster.lemma_union |= a_lemma_bag
-            if a_entities:
-                cluster.entity_union |= a_entities
+            if a_entities is not None:
+                # `is not None`, not truthy -- a KNOWN empty result must still
+                # promote the union from "never checked" (None) to "checked,
+                # empty" (frozenset()), so a LATER member's disagreement can
+                # register as a real veto instead of deferring as unknown.
+                cluster.entity_union = (cluster.entity_union or frozenset()) | a_entities
             cluster.min_ts = min(cluster.min_ts, ts)
             cluster.max_ts = max(cluster.max_ts, ts)
             cluster.member_ids.append(article_id)
@@ -405,7 +429,7 @@ def run(
                 emb_sum=(a_emb_np.copy() if a_emb_np is not None else zero_vec),
                 member_count=1 if a_emb_np is not None else 0,
                 lemma_union=set(a_lemma_bag),
-                entity_union=set(a_entities),
+                entity_union=a_entities,  # None ("never checked") is preserved, not coerced to empty
                 min_ts=ts,
                 max_ts=ts,
                 member_ids=[article_id],
@@ -451,14 +475,26 @@ def _flatten_override(entities_json: object) -> frozenset[str] | None:
     """If a caller passed real entities_json (production shape:
     {"persons": [...], "orgs": [...], "locations": [...]}) for a specific
     article via entities_by_article_id, use that instead of the heuristic.
-    Returns None if nothing usable was provided, so the caller falls back."""
+    Returns None only if NOTHING usable was provided at all (not a dict --
+    i.e. this article has no override, "unclassified" from this harness's
+    point of view) -- NOT when the override IS a dict that happens to
+    flatten to an empty set. Those are different states: a real classifier
+    that ran and found zero entities is genuine information ("classified,
+    confirmed empty"), not "no data" -- collapsing them was a real bug this
+    harness had (mirroring the identical bug ADR-012 found and fixed in
+    TickerAutomation's own api/clusters/service.py): a `bool(flat)` check
+    here silently turned "both sides classified, both empty, 0 overlap
+    possible" into "no signal, don't reject", which measurably let several
+    adversarial hard-negative pairs with genuinely empty entity sets slip
+    through the confirm gate unchallenged. See
+    diagnose_and_gate_recall.py."""
     if not isinstance(entities_json, dict):
         return None
     flat: set[str] = set()
     for values in entities_json.values():
         if isinstance(values, list):
             flat.update(str(v) for v in values)
-    return frozenset(flat) if flat else None
+    return frozenset(flat)
 
 
 class _UnionFind:
@@ -521,13 +557,14 @@ def reconcile_clusters(
     by_id = {a["id"]: a for a in articles}
     active_window = timedelta(hours=active_window_hours)
 
-    def entities_for(article_id: str, article: dict) -> frozenset[str]:
+    def entities_for(article_id: str, article: dict) -> frozenset[str] | None:
         override = _flatten_override(overrides.get(article_id))
         if override is not None:
-            return override
+            return override  # real classified result, possibly empty -- KNOWN
         if production_fidelity_mode:
-            return frozenset()
-        return _heuristic_entities(article.get("original_title", ""), article.get("original_body"))
+            return None  # genuinely unknown
+        heuristic = _heuristic_entities(article.get("original_title", ""), article.get("original_body"))
+        return heuristic if heuristic else None
 
     groups: dict[str, list[str]] = {}
     for aid, label in result.assignments.items():
