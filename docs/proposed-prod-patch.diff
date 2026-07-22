@@ -1,0 +1,279 @@
+# DRAFT — NOT APPLIED ANYWHERE. Review-only sketch of what ADR-011-DRAFT would
+# require in TickerAutomation (api/ingestion/, api/clusters/). This is
+# illustrative of SHAPE and SCOPE, not a finished, tested patch — several
+# hunks reference work that doesn't exist yet in that repo (a per-article
+# entity classifier ahead of clustering; see ADR-011-DRAFT's "ingestion
+# sequencing requirement" section, point 1) and are written as the intended
+# call shape, not a working implementation. Do NOT apply this diff as-is.
+# Needs, at minimum, before it could really land:
+#   - A real EPIC-4 per-article NER call (classify_entities() below is a stub
+#     signature, not implemented anywhere in TickerAutomation today).
+#   - A migration with a real downgrade() and a data-migration plan for
+#     backfilling embedding_centroid/entity_tokens_union on existing clusters
+#     (see module conventions: schema changes affecting existing data need a
+#     plan in the PR description).
+#   - Natan's sign-off per CLAUDE.md ("Any change to docs/ARCHITECTURE.md or
+#     docs/ADRs/", "any new role or permission", "any deviation from
+#     acceptance criteria" all require asking first — this is all three at
+#     once, plus a schema change, so it needs a real Jira story before code).
+#
+# --- a/api/clusters/models.py
+# +++ b/api/clusters/models.py
+@@ -8,6 +8,7 @@
+ from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, func
+ from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+ from sqlalchemy.orm import Mapped, mapped_column, relationship
++from pgvector.sqlalchemy import Vector
+
+ from api.core.base import Base
+
+@@ -28,6 +29,20 @@
+     unique_agency_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
+     entities_json: Mapped[dict[str, object] | None] = mapped_column(JSONB, nullable=True)
+     topic_tags: Mapped[list[str] | None] = mapped_column(ARRAY(String), nullable=True)
++    # --- ADR-011-DRAFT: cluster-level aggregates, maintained incrementally as
++    # members join (see clusters/service.py::_assign_to_existing). Comparisons
++    # run against these, never against a single "best matching" member or
++    # representative — see ADR-011-DRAFT §1.
++    embedding_centroid: Mapped[list[float] | None] = mapped_column(Vector(1024), nullable=True)
++    member_count_with_embedding: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
++    lemma_tokens_union: Mapped[list[str] | None] = mapped_column(ARRAY(String), nullable=True)
++    entity_tokens_union: Mapped[list[str] | None] = mapped_column(ARRAY(String), nullable=True)
++    # Nearest/furthest member timestamp, for the temporal-decay gate
++    # (ADR-011-DRAFT §3) without re-querying articles per comparison.
++    earliest_member_ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
++    latest_member_ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+     active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true")
+     related_to_cluster_id: Mapped[UUID | None] = mapped_column(
+         ForeignKey("clusters.id", ondelete="SET NULL"), nullable=True
+#
+# --- a/alembic/versions/20260721_1000_add_cluster_aggregates.py (NEW FILE)
+# +++ b/alembic/versions/20260721_1000_add_cluster_aggregates.py
+@@ -0,0 +1,48 @@
++"""add cluster-level aggregates for ADR-011-DRAFT centroid comparison
++
++Revision ID: 20260721_1000
++Revises: <latest head>
++Create Date: 2026-07-21
++
++DATA MIGRATION PLAN (required per repo convention for schema changes
++affecting existing data): existing clusters get embedding_centroid /
++lemma_tokens_union / entity_tokens_union backfilled by a one-off script that
++recomputes them from each cluster's current member articles (mean of
++articles.embedding, union of per-article lemma tokens computed offline,
++union of entities_json where already populated). Until backfilled, NULL
++aggregates must make find_cluster_for degrade to "no centroid candidate,
++skip to new-cluster" rather than crash or silently compare against a
++zero-vector -- this needs an explicit NULL-guard in the service-layer code,
++not just a DB default.
++"""
++from __future__ import annotations
++
++import sqlalchemy as sa
++from alembic import op
++from pgvector.sqlalchemy import Vector
++
++revision = "20260721_1000"
++down_revision = None  # placeholder -- real value is the actual current head
++
++
++def upgrade() -> None:
++    op.add_column("clusters", sa.Column("embedding_centroid", Vector(1024), nullable=True))
++    op.add_column("clusters", sa.Column("member_count_with_embedding", sa.Integer(), nullable=False, server_default="0"))
++    op.add_column("clusters", sa.Column("lemma_tokens_union", sa.ARRAY(sa.String()), nullable=True))
++    op.add_column("clusters", sa.Column("entity_tokens_union", sa.ARRAY(sa.String()), nullable=True))
++    op.add_column("clusters", sa.Column("earliest_member_ts", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()))
++    op.add_column("clusters", sa.Column("latest_member_ts", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()))
++    # HNSW index on the centroid, mirroring articles.embedding's existing index.
++    op.execute("CREATE INDEX ix_clusters_embedding_centroid_hnsw ON clusters USING hnsw (embedding_centroid vector_cosine_ops)")
++
++
++def downgrade() -> None:
++    op.execute("DROP INDEX IF EXISTS ix_clusters_embedding_centroid_hnsw")
++    op.drop_column("clusters", "latest_member_ts")
++    op.drop_column("clusters", "earliest_member_ts")
++    op.drop_column("clusters", "entity_tokens_union")
++    op.drop_column("clusters", "lemma_tokens_union")
++    op.drop_column("clusters", "member_count_with_embedding")
++    op.drop_column("clusters", "embedding_centroid")
+#
+# --- a/api/clusters/service.py
+# +++ b/api/clusters/service.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+
+ from datetime import UTC, datetime, timedelta
++from api.ingestion.deduplication.confirm import lemma_or_entity_confirms  # NEW, see below
+ from typing import TYPE_CHECKING
+ from uuid import UUID, uuid4
+
+@@ -27,13 +28,17 @@
+     source_id: UUID | None = None,
+     entities: list[str] | None = None,
+     embedding_provider: EmbeddingProvider | None = None,
+     skip_exact_match: bool = False,
+ ) -> Cluster | None:
+     """Find an existing cluster for *article* or create a new one.
+
+     Pipeline:
+       1. Exact match (agency_external_id / content_hash / source_url) — unless
+          *skip_exact_match* is True (manual paste).  Returns None to signal
+          "this article is already ingested; drop it."
+-      2. Title shingle Jaccard >= 0.55 vs active cluster representatives.
+-      3. Named-entity overlap (>= 2 entities, +-2h window).  Skipped when
+-         *entities* is None (EPIC-4 not yet available).
+-      4. Embedding cosine similarity >= 0.85 via pgvector.  Skipped when no
+-         *embedding_provider* is supplied.
++      2. Title shingle Jaccard >= 0.55 vs active cluster representatives,
++         AND lemma-or-entity confirm against the cluster's aggregate
++         (ADR-011-DRAFT §2) -- no longer an unconditional merge.
++      3. [REMOVED as a separate step -- entity overlap is now folded into
++         steps 2/4's conjunctive confirm rather than being its own
++         first-match-wins step; see ADR-011-DRAFT §2. `entities` must be
++         populated by a real per-article classifier call BEFORE this
++         function runs -- see point 1 below, still unimplemented.]
++      4. Embedding cosine similarity >= *embedding_floor* (lowered from 0.85;
++         safe only because it's now gated) against the CLUSTER CENTROID
++         (ADR-011-DRAFT §1), with a Gaussian temporal decay (§3) and the same
++         lemma-or-entity confirm gate as step 2. Skipped when no
++         *embedding_provider* is supplied.
+
+     ADR-011-DRAFT REQUIREMENT (unimplemented as of this diff): *entities*
+     must come from a real per-article NER/classification call that runs
+     BEFORE this function, for every incoming article -- not only for a
+     cluster's eventual representative after the fact. No such call exists
+     in this codebase yet; this signature accepting `entities` predates that
+     work and today is always None at both call sites (pipeline.py,
+     editorial/service.py) -- see ADR-011-DRAFT's "ingestion sequencing
+     requirement" for what needs to be built first.
+     """
+@@ -70,20 +75,26 @@
+     # ── Step 2: shingle similarity ─────────────────────────────────────────────
+-    shingle = ShingleChecker(session)
+-    cluster_id = await shingle.find_similar_cluster(
+-        article.original_title, article.language, active_since
+-    )
+-    if cluster_id:
++    shingle = ShingleChecker(session)
++    candidate_id = await shingle.find_similar_cluster(
++        article.original_title, article.language, active_since
++    )
++    if candidate_id and await lemma_or_entity_confirms(
++        session, article, entities, candidate_id
++    ):
++        cluster_id = candidate_id
+         log.info("cluster.shingle_match", cluster_id=str(cluster_id))
+         return await _assign_to_existing(cluster_id, source_id, session, repo)
+
+-    # ── Step 3: NER overlap ────────────────────────────────────────────────────
+-    ner = NerChecker(session)
+-    cluster_id = await ner.find_cluster_by_entities(entities, datetime.now(UTC))
+-    if cluster_id:
+-        log.info("cluster.ner_match", cluster_id=str(cluster_id))
+-        return await _assign_to_existing(cluster_id, source_id, session, repo)
+-
+     # ── Step 4: embedding similarity ──────────────────────────────────────────
+     if embedding_provider is not None:
+         from api.ingestion.deduplication.embedding import EmbeddingChecker
+
+         emb = EmbeddingChecker(session, embedding_provider)
+-        cluster_id = await emb.find_similar_cluster(
+-            f"{article.original_title} {article.original_body}",
+-            active_since,
+-        )
+-        if cluster_id:
++        candidate_id = await emb.find_similar_cluster_by_centroid(
++            f"{article.original_title} {article.original_body}",
++            active_since,
++            embedding_floor=settings.dedup_embedding_floor,  # NEW setting, replaces the old bare 0.85
++            temporal_sigma_hours=settings.dedup_temporal_sigma_hours,  # NEW setting
++        )
++        if candidate_id and await lemma_or_entity_confirms(
++            session, article, entities, candidate_id
++        ):
++            cluster_id = candidate_id
+             log.info("cluster.embedding_match", cluster_id=str(cluster_id))
+             return await _assign_to_existing(cluster_id, source_id, session, repo)
+#
+# --- a/api/clusters/service.py (continued: _assign_to_existing must maintain aggregates)
+# +++ b/api/clusters/service.py
+@@ -120,6 +131,17 @@
+     cluster.source_count += 1
++    # ADR-011-DRAFT §1: keep the cluster's aggregate representation current
++    # so the NEXT incoming article compares against the whole cluster, not
++    # just whichever member happened to be the representative.
++    if article.embedding is not None:
++        cluster.embedding_centroid = _running_mean(
++            cluster.embedding_centroid, cluster.member_count_with_embedding, article.embedding
++        )
++        cluster.member_count_with_embedding += 1
++    cluster.lemma_tokens_union = _union(cluster.lemma_tokens_union, _lemma_tokens(article))
++    if entities:
++        cluster.entity_tokens_union = _union(cluster.entity_tokens_union, entities)
++    cluster.earliest_member_ts = min(cluster.earliest_member_ts, article.ingested_ts)
++    cluster.latest_member_ts = max(cluster.latest_member_ts, article.ingested_ts)
+     ...
+#
+# --- a/api/ingestion/deduplication/confirm.py (NEW FILE)
+# +++ b/api/ingestion/deduplication/confirm.py
+@@ -0,0 +1,40 @@
++"""ADR-011-DRAFT §2: the conjunctive lemma-or-entity confirm shared by both
++the shingle step and the embedding step in clusters/service.py. Extracted
++here (rather than duplicated inline) since both steps need the identical
++gate. Mirrors algorithms/redesigned_clustering.py::_confirm in the
++clustering-playground repo -- port the logic, not just the shape, when this
++is actually implemented; that playground module is the validated reference.
++"""
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++from uuid import UUID
++
++if TYPE_CHECKING:
++    from sqlalchemy.ext.asyncio import AsyncSession
++    from api.ingestion.normalizer import NormalizedArticle
++
++
++async def lemma_or_entity_confirms(
++    session: AsyncSession,
++    article: NormalizedArticle,
++    entities: list[str] | None,
++    candidate_cluster_id: UUID,
++) -> bool:
++    """Returns True if `article` should merge into `candidate_cluster_id`
++    per the ADR-011-DRAFT conjunctive gate: lemma-bag-jaccard(article,
++    cluster.lemma_tokens_union) >= floor, OR entity overlap confirms; an
++    explicit "both classified, no overlap" entity result VETOES the merge
++    even if the lemma score alone would pass (see ADR-011-DRAFT §2/§4 and
++    the tri-state semantics of entities_confirm_same_story in
++    api/ingestion/deduplication/ner.py, reused here rather than
++    reinvented).
++
++    STUB: not implemented in this diff -- requires the lemma-tokenization
++    layer (nothing in TickerAutomation lemmatizes today; the playground's
++    Stanza-based algorithms/layers/pipeline.py is NOT verbatim-portable, see
++    that module's own docstring) and requires `entities` to be non-None at
++    call time, which in turn requires point 1 of ADR-011-DRAFT's ingestion
++    sequencing requirement to be built first.
++    """
++    raise NotImplementedError("ADR-011-DRAFT: needs real lemma tokenization + EPIC-4 entities wired ahead of clustering")
+#
+# --- a/api/ingestion/pipeline.py
+# +++ b/api/ingestion/pipeline.py
+@@ -25,10 +25,16 @@
+     normalized = normalize(item, source_language=source_language)
+
++    # ADR-011-DRAFT point 1 (UNIMPLEMENTED): entities must be extracted for
++    # EVERY incoming article, before clustering, not only for whichever
++    # article later becomes a cluster's representative. No such call exists
++    # yet -- this is a stub showing where it needs to go.
++    entities = await classify_entities(normalized) if settings.epic4_entities_enabled else None
++
+     cluster = await find_cluster_for(
+         normalized,
+         session,
+         source_id=source_id,
++        entities=entities,
+         embedding_provider=embedding_provider,
+     )
+     if cluster is None:
